@@ -2200,5 +2200,107 @@ class TestMaterialResolutionTolerance(unittest.TestCase):
         self.assertFalse(vd.is_material_resolution_acceptable(320, 240))
 
 
+class TestVideoEngineHardening(unittest.TestCase):
+    """Focused tests for timeline planning and render-entry hardening."""
+
+    def test_plan_subclip_windows_tiles_with_remainder(self):
+        windows = vd.plan_subclip_windows(10.0, 3.0)
+        self.assertEqual(windows, [(0.0, 3.0), (3.0, 6.0), (6.0, 9.0), (9.0, 10.0)])
+
+    def test_plan_subclip_windows_exact_multiple_has_no_empty_tail(self):
+        self.assertEqual(vd.plan_subclip_windows(9.0, 3.0), [(0.0, 3.0), (3.0, 6.0), (6.0, 9.0)])
+
+    def test_plan_subclip_windows_short_clip_single_window(self):
+        self.assertEqual(vd.plan_subclip_windows(2.0, 5.0), [(0.0, 2.0)])
+
+    def test_plan_subclip_windows_sequential_keeps_only_first_window(self):
+        self.assertEqual(
+            vd.plan_subclip_windows(10.0, 3.0, sequential=True), [(0.0, 3.0)]
+        )
+
+    def test_plan_subclip_windows_rejects_nonpositive_or_nonfinite_input(self):
+        for clip_duration, segment in ((0.0, 3.0), (-1.0, 3.0), (10.0, 0.0), (10.0, -2.0), (float("nan"), 3.0), (10.0, float("inf"))):
+            with self.subTest(clip_duration=clip_duration, segment=segment):
+                with self.assertRaises(ValueError):
+                    vd.plan_subclip_windows(clip_duration, segment)
+
+    def test_combine_videos_rejects_nonpositive_max_clip_duration(self):
+        # A non-positive segment length used to hang the segmentation loop.
+        for bad in (0, -5, float("nan"), float("inf")):
+            with self.subTest(max_clip_duration=bad):
+                with self.assertRaisesRegex(ValueError, "max_clip_duration"):
+                    vd.combine_videos(
+                        combined_video_path="/tmp/unused-combined.mp4",
+                        video_paths=["/tmp/a.mp4"],
+                        audio_file="/tmp/audio.mp3",
+                        max_clip_duration=bad,
+                    )
+
+    def test_combine_videos_rejects_nonfinite_audio_duration(self):
+        class _FakeAudioClip:
+            duration = float("nan")
+
+            def close(self):
+                pass
+
+        with patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()):
+            with self.assertRaisesRegex(ValueError, "audio_duration"):
+                vd.combine_videos(
+                    combined_video_path="/tmp/unused-combined.mp4",
+                    video_paths=[],
+                    audio_file="/tmp/audio.mp3",
+                )
+
+    def test_subclipped_clip_rejects_invalid_duration(self):
+        for args, kwargs in (
+            (("a.mp4", 4, 4), {}),
+            (("a.mp4", 5, 4), {}),
+            (("a.mp4",), {"duration": 0}),
+            (("a.mp4",), {"duration": -1.5}),
+            (("a.mp4",), {"duration": float("nan")}),
+            (("a.mp4",), {}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    vd.SubClippedVideoClip(*args, **kwargs)
+
+    def test_subclipped_clip_accepts_positive_window(self):
+        clip = vd.SubClippedVideoClip("a.mp4", 1, 4, source_file_path="a.mp4")
+        self.assertEqual(clip.duration, 3)
+        self.assertEqual(clip.source_file_path, "a.mp4")
+
+    def test_close_clip_does_not_run_full_gc_per_call(self):
+        class _FakeClip:
+            def __init__(self):
+                self.reader = None
+                self.closed = False
+
+        fake = _FakeClip()
+        with patch("gc.collect") as gc_collect:
+            vd.close_clip(fake)
+            vd.close_clip(None)
+        gc_collect.assert_not_called()
+
+    def test_concat_rejects_empty_staged_output(self):
+        def fake_run(*_args, **_kwargs):
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_file = os.path.join(tmp_dir, "out.mp4")
+            with (
+                patch.object(vd, "_ffmpeg_encoder_exists", return_value=True),
+                patch.object(vd, "_get_effective_video_codec", return_value="libx264"),
+                patch.object(vd.subprocess, "run", side_effect=fake_run),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "no output"):
+                    vd.concat_video_clips_with_ffmpeg(
+                        clip_files=["a.mp4", "b.mp4"],
+                        output_file=output_file,
+                        threads=1,
+                        output_dir=tmp_dir,
+                    )
+            self.assertFalse(os.path.exists(output_file))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,6 @@ import io
 import math
 import os
 import random
-import gc
 import subprocess
 import sys
 import tempfile
@@ -44,6 +43,11 @@ from app.models.schema import (
 )
 from app.services import bgm as bgm_service
 from app.services.utils import subtitle_shaping, video_effects
+from app.services.utils.video_timeline import (
+    plan_subclip_windows,
+    validate_non_negative_finite,
+    validate_positive_finite,
+)
 from app.utils import file_security, logging_utils, utils
 from app.utils.subtitle_reader import moviepy_subtitles
 
@@ -65,9 +69,17 @@ class SubClippedVideoClip:
         self.height = height
         self.source_file_path = source_file_path or file_path
         if duration is None:
+            if start_time is None or end_time is None:
+                raise ValueError(
+                    "SubClippedVideoClip requires start_time/end_time or duration"
+                )
             self.duration = end_time - start_time
         else:
             self.duration = duration
+        # A zero/negative/NaN duration can never be rendered and previously made
+        # the looping stage of combine_videos spin forever.
+        if not math.isfinite(float(self.duration)) or float(self.duration) <= 0:
+            raise ValueError(f"invalid clip duration: {self.duration!r}")
 
     def __str__(self):
         return f"SubClippedVideoClip(file_path={self.file_path}, start_time={self.start_time}, end_time={self.end_time}, duration={self.duration}, width={self.width}, height={self.height})"
@@ -708,7 +720,7 @@ def concat_video_clips_with_ffmpeg(
             _disable_runtime_video_codec(effective_codec, str(exc))
         # Failed attempts and in-progress output stay private until FFmpeg has
         # finished. Publication errors must not trigger another codec attempt.
-        if os.path.getsize(staged_output) == 0:
+        if not os.path.exists(staged_output) or os.path.getsize(staged_output) == 0:
             raise RuntimeError("ffmpeg concat produced no output")
         os.replace(staged_output, output_file)
         return result_codec
@@ -861,9 +873,12 @@ def close_clip(clip):
             
     except Exception as e:
         logger.error(f"failed to close clip: {str(e)}")
-    
+
+    # Deliberately no gc.collect() here: close_clip runs once per clip (and
+    # recursively per composite child), so a full collection every call makes
+    # rendering quadratic in live objects. CPython refcounting already frees
+    # the clip as soon as the last reference drops.
     del clip
-    gc.collect()
 
 def delete_files(files: List[str] | str):
     if isinstance(files, str):
@@ -997,6 +1012,9 @@ def combine_videos(
     # Direct callers and persisted tasks can still supply the raw string.
     # Normalize it once for all downstream enum access.
     video_concat_mode = VideoConcatMode(video_concat_mode or VideoConcatMode.random)
+    # Fail fast on nonsensical segment length: a non-positive max_clip_duration
+    # previously made the segmentation loop never advance (infinite loop).
+    max_clip_duration = validate_positive_finite(max_clip_duration, "max_clip_duration")
     audio_clip = AudioFileClip(audio_file)
     try:
         # 这里只需要读取旁白音频时长来决定素材视频拼接长度；后续不会再使用
@@ -1004,6 +1022,7 @@ def combine_videos(
         audio_duration = audio_clip.duration
     finally:
         close_clip(audio_clip)
+    audio_duration = validate_non_negative_finite(audio_duration, "audio_duration")
     logger.info(f"audio duration: {audio_duration} seconds")
     logger.info(f"maximum clip duration: {max_clip_duration} seconds")
     required_video_duration = _get_required_video_duration(audio_duration)
@@ -1057,29 +1076,26 @@ def combine_videos(
         finally:
             close_clip(clip)
         
-        start_time = 0
-
-        while start_time < clip_duration:
-            end_time = min(start_time + source_clip_duration, clip_duration)
-
-            # 保留所有有效分段。
-            # 这样既不会丢掉“整段视频本身就短于 max_clip_duration”的素材，
-            # 也不会吞掉长视频最后剩下的一小段尾部内容。
-            if end_time > start_time:
-                subclipped_items.append(
-                    SubClippedVideoClip(
-                        file_path=video_path,
-                        start_time=start_time,
-                        end_time=end_time,
-                        width=clip_w,
-                        height=clip_h,
-                        source_file_path=video_path,
-                    )
+        # 保留所有有效分段。
+        # 这样既不会丢掉“整段视频本身就短于 max_clip_duration”的素材，
+        # 也不会吞掉长视频最后剩下的一小段尾部内容。
+        # plan_subclip_windows 只返回 end > start 的正时长窗口，
+        # 从根本上杜绝零时长分段导致的死循环。
+        for start_time, end_time in plan_subclip_windows(
+            clip_duration,
+            source_clip_duration,
+            sequential=video_concat_mode.value == VideoConcatMode.sequential.value,
+        ):
+            subclipped_items.append(
+                SubClippedVideoClip(
+                    file_path=video_path,
+                    start_time=start_time,
+                    end_time=end_time,
+                    width=clip_w,
+                    height=clip_h,
+                    source_file_path=video_path,
                 )
-
-            start_time = end_time
-            if video_concat_mode.value == VideoConcatMode.sequential.value:
-                break
+            )
 
     subclipped_items = _prioritize_unique_source_clips(
         subclipped_items=subclipped_items,
@@ -1255,6 +1271,16 @@ def combine_videos(
             f"({required_video_duration:.2f}s), looping clips to match audio length."
         )
         base_clips = processed_clips.copy()
+        # Guard the cycle: if every base clip has a non-positive/NaN duration the
+        # accumulated duration never reaches the required value and itertools.cycle
+        # would spin forever. Fail loudly instead of hanging the render worker.
+        if any(
+            not math.isfinite(float(clip.duration)) or float(clip.duration) <= 0
+            for clip in base_clips
+        ):
+            raise RuntimeError(
+                "cannot loop clips: processed clips have no positive duration"
+            )
         for clip in itertools.cycle(base_clips):
             if video_duration >= required_video_duration:
                 break
