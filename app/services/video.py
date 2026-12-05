@@ -457,6 +457,9 @@ def _write_videofile_with_codec_fallback(
             used_codec = _write_videofile_with_codec_fallback(
                 clip, temp_output, codec, **kwargs
             )
+            # Never publish an empty/missing artifact: a zero-byte file would
+            # pass os.replace but fail every downstream consumer.
+            _verify_output_file(temp_output)
             os.replace(temp_output, output_file)
             return used_codec
         finally:
@@ -708,8 +711,7 @@ def concat_video_clips_with_ffmpeg(
             _disable_runtime_video_codec(effective_codec, str(exc))
         # Failed attempts and in-progress output stay private until FFmpeg has
         # finished. Publication errors must not trigger another codec attempt.
-        if os.path.getsize(staged_output) == 0:
-            raise RuntimeError("ffmpeg concat produced no output")
+        _verify_output_file(staged_output)  # raises RuntimeError on missing/empty output
         os.replace(staged_output, output_file)
         return result_codec
     finally:
@@ -828,7 +830,22 @@ def _open_video_clip_quietly(video_path: str, audio: bool = False) -> VideoFileC
     return clip
 
 
-def close_clip(clip):
+def _verify_output_file(path: str) -> None:
+    """
+    确认输出文件真实存在且非空。
+
+    FFmpeg/MoviePy 在极少数情况下会“成功”退出但没有产出内容。原子发布
+    路径在 os.replace 之前调用本函数，避免把空文件暴露给用户。
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise RuntimeError(f"render output was not created: {path}") from exc
+    if size <= 0:
+        raise RuntimeError(f"render output is empty: {path}")
+
+
+def close_clip(clip, _nested=False):
     if clip is None:
         return
         
@@ -850,10 +867,13 @@ def close_clip(clip):
             del clip.mask
             
         # handle child clips in composite clips
+        # Recursion propagates _nested=True so gc.collect() runs once at the
+        # outermost call instead of once per node (a full GC per child made
+        # closing deep composite trees quadratic).
         if hasattr(clip, 'clips') and clip.clips:
             for child_clip in clip.clips:
                 if child_clip is not clip:  # avoid possible circular references
-                    close_clip(child_clip)
+                    close_clip(child_clip, _nested=True)
             
         # clear clip list
         if hasattr(clip, 'clips'):
@@ -863,7 +883,8 @@ def close_clip(clip):
         logger.error(f"failed to close clip: {str(e)}")
     
     del clip
-    gc.collect()
+    if not _nested:
+        gc.collect()
 
 def delete_files(files: List[str] | str):
     if isinstance(files, str):
@@ -1025,7 +1046,7 @@ def combine_videos(
     # 仍固定读取 3 秒再慢放、裁剪，下一段却从源视频第 3 秒开始，会跳过中间
     # 1.5 秒画面。该计算同时保证不同速度下的源时间线连续且无重叠。
     source_clip_duration = max_clip_duration * normalized_clip_speed
-    output_dir = os.path.dirname(combined_video_path)
+    output_dir = os.path.dirname(os.path.abspath(combined_video_path))
 
     aspect = VideoAspect(video_aspect)
     fit_mode = VideoFitMode(video_fit_mode)
@@ -1269,11 +1290,11 @@ def combine_videos(
     # merge video clips progressively, avoid loading all videos at once to avoid memory overflow
     logger.info("starting clip merging process")
     if not processed_clips:
-        if video_paths:
-            raise RuntimeError("no readable video clips available for merging")
-        logger.warning("no clips available for merging")
-        return combined_video_path
-    
+        # Neither path may report success without producing an output file:
+        # the caller treats a returned path as a usable artifact.
+        if not video_paths:
+            raise RuntimeError("no input materials provided for video composition")
+        raise RuntimeError("no readable video clips available for merging")
     clip_files = [clip.file_path for clip in processed_clips]
     logger.info(f"concatenating {len(clip_files)} clips with ffmpeg")
     try:
@@ -1634,7 +1655,7 @@ def generate_video(
     # https://github.com/harry0703/MoneyPrinterTurbo/issues/217
     # PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: 'final-1.mp4.tempTEMP_MPY_wvf_snd.mp3'
     # write into the same directory as the output file
-    output_dir = os.path.dirname(output_file)
+    output_dir = os.path.dirname(os.path.abspath(output_file))
 
     font_path = ""
     if params.subtitle_enabled:
@@ -1953,6 +1974,7 @@ def generate_video(
                 bgm_clip = bgm_source_clip.with_effects(bgm_effects)
                 audio_clip = CompositeAudioClip([audio_clip, bgm_clip])
             except Exception:
+                # BGM 失败不应让整个任务失败：旁白原样输出，错误向上传递返回值
                 bgm_mix_succeeded = False
                 # 记录完整堆栈和稳定上下文，便于区分文件解码、MoviePy 特效和
                 # CompositeAudioClip 失败；文件内容与 API Key 不会进入日志。
@@ -2086,6 +2108,7 @@ def render_image_zoom_video(
             final_clip.write_videofile(
                 temp_path, fps=30, logger=None, ffmpeg_params=_BT709_FFMPEG_PARAMS
             )
+            _verify_output_file(temp_path)
         finally:
             close_clip(final_clip)
         os.replace(temp_path, video_file)
@@ -2161,6 +2184,7 @@ def preprocess_video(
                 )
                 # 探测到低分辨率素材后立即关闭资源，并且不要把该素材返回给后续流程。
                 close_clip(clip)
+                clip = None
                 continue
 
             if is_image:
@@ -2168,6 +2192,7 @@ def preprocess_video(
                 # 探测尺寸时已经打开过一次素材，这里先释放探测句柄，再渲染
                 # 用于导出的图片片段。
                 close_clip(clip)
+                clip = None
                 video_file = render_image_zoom_video(
                     material_source_path, clip_duration, image_motion=image_motion
                 )
@@ -2176,12 +2201,20 @@ def preprocess_video(
             else:
                 # 普通视频素材只需要读取尺寸做校验，校验完成后立即释放句柄即可。
                 close_clip(clip)
+                clip = None
                 # Update url to the resolved absolute path so that downstream
                 # stages (combine_videos) can open the file without re-resolving.
                 material.url = material_source_path
-        except Exception:
-            close_clip(clip)
-            raise
+        except Exception as exc:
+            # 单个素材渲染失败不应让整批任务失败：跳过该素材并继续处理其他
+            # 素材；若全部失败，下游会以“无可用素材”报错。
+            logger.warning(
+                f"skip material after preprocessing failure: {material.url}, "
+                f"error: {exc}"
+            )
+            if clip is not None:
+                close_clip(clip)
+            continue
 
         valid_materials.append(material)
 

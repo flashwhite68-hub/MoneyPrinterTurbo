@@ -1086,15 +1086,17 @@ class TestVideoService(unittest.TestCase):
             audio_file = os.path.join(temp_dir, "audio.mp3")
 
             with patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()):
-                # Use empty video_paths to avoid heavy video processing while
-                # still exercising transition mode normalization logic.
-                result = vd.combine_videos(
-                    combined_video_path=combined_video_path,
-                    video_paths=[],
-                    audio_file=audio_file,
-                    video_transition_mode=None,
-                )
-                self.assertEqual(result, combined_video_path)
+                # video_paths is empty, so the call must now fail loudly instead of
+                # reporting success for a file that was never created.
+                # The transition-mode normalization still runs before the error.
+                with self.assertRaisesRegex(RuntimeError, "no input materials"):
+                    vd.combine_videos(
+                        combined_video_path=combined_video_path,
+                        video_paths=[],
+                        audio_file=audio_file,
+                        video_transition_mode=None,
+                    )
+                self.assertFalse(os.path.exists(combined_video_path))
 
     def _capture_source_ranges_for_clip_speed(
         self,
