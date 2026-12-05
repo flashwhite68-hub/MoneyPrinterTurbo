@@ -2177,6 +2177,109 @@ class TestVideoService(unittest.TestCase):
                     result = vd._get_temp_audio_dir("/some/output/dir")
                     self.assertEqual(result, "/some/output/dir")
 
+    def test_combine_videos_rejects_non_positive_max_clip_duration(self):
+        """A zero/negative clip cap yields an empty timeline; fail loudly."""
+        for bad_value in (0, -1, -5):
+            with self.subTest(max_clip_duration=bad_value):
+                with self.assertRaisesRegex(ValueError, "max_clip_duration"):
+                    vd.combine_videos(
+                        combined_video_path="/tmp/unused-combined.mp4",
+                        video_paths=[],
+                        audio_file="/tmp/unused-audio.mp3",
+                        max_clip_duration=bad_value,
+                    )
+
+    def test_combine_videos_rejects_non_numeric_max_clip_duration(self):
+        with self.assertRaisesRegex(ValueError, "max_clip_duration"):
+            vd.combine_videos(
+                combined_video_path="/tmp/unused-combined.mp4",
+                video_paths=[],
+                audio_file="/tmp/unused-audio.mp3",
+                max_clip_duration="not-a-number",
+            )
+
+    def test_concat_video_clips_with_ffmpeg_rejects_empty_clip_list(self):
+        """An empty manifest cannot encode a film and must fail before FFmpeg."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.object(vd.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "clip_files must not be empty"):
+                    vd.concat_video_clips_with_ffmpeg(
+                        clip_files=[],
+                        output_file=os.path.join(temp_dir, "combined.mp4"),
+                        threads=1,
+                        output_dir=temp_dir,
+                    )
+            run.assert_not_called()
+
+    def test_estimate_clip_output_duration(self):
+        """Estimates reflect the cap and playback speed consistently."""
+        long_item = vd.SubClippedVideoClip("a.mp4", 0, 10, source_file_path="a.mp4")
+        short_item = vd.SubClippedVideoClip("b.mp4", 0, 2, source_file_path="b.mp4")
+
+        self.assertEqual(
+            vd._estimate_clip_output_duration(
+                long_item, max_clip_duration=5, clip_speed=1.0
+            ),
+            5.0,
+        )
+        self.assertEqual(
+            vd._estimate_clip_output_duration(
+                long_item, max_clip_duration=5, clip_speed=0.5
+            ),
+            5.0,
+        )
+        self.assertAlmostEqual(
+            vd._estimate_clip_output_duration(
+                short_item, max_clip_duration=5, clip_speed=2.0
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            vd._estimate_clip_output_duration(
+                short_item, max_clip_duration=5, clip_speed=1.0
+            ),
+            2.0,
+        )
+
+    def test_generate_video_warns_when_subtitle_file_missing(self):
+        """A requested-but-missing subtitle file must log instead of failing."""
+        params = vd.VideoParams(
+            video_subject="test", subtitle_enabled=True, bgm_type=""
+        )
+        source_video = _FakeMoviePyClip()
+        voice_source = _FakeMoviePyClip()
+        with (
+            patch.object(
+                vd, "_open_video_clip_quietly", return_value=source_video
+            ),
+            patch.object(vd, "AudioFileClip", return_value=voice_source),
+            patch.object(vd, "SubtitlesClip") as subtitle_loader,
+            patch.object(vd, "TextClip"),
+            patch.object(vd, "_write_videofile_with_codec_fallback") as writer,
+            patch.object(
+                vd, "_get_configured_video_codec", return_value="libx264"
+            ),
+            patch.object(vd.os.path, "exists", return_value=False),
+            patch.object(vd.logger, "warning") as warning,
+        ):
+            result = vd.generate_video(
+                video_path="combined.mp4",
+                audio_path="voice.mp3",
+                subtitle_path="missing.srt",
+                output_file="final.mp4",
+                params=params,
+            )
+
+        self.assertTrue(result)
+        subtitle_loader.assert_not_called()
+        writer.assert_called_once()
+        self.assertTrue(
+            any(
+                "subtitle file not found" in str(call.args[0])
+                for call in warning.call_args_list
+            )
+        )
+
 
 class TestMaterialResolutionTolerance(unittest.TestCase):
     def test_accepts_material_at_the_nominal_minimum(self):

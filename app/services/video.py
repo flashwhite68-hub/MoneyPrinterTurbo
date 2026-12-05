@@ -218,6 +218,22 @@ def _get_required_video_duration(audio_duration: float) -> float:
     return max(0.0, float(audio_duration) + _VIDEO_DURATION_SAFETY_MARGIN)
 
 
+def _estimate_clip_output_duration(
+    subclipped_item,
+    *,
+    max_clip_duration: int,
+    clip_speed: float,
+) -> float:
+    """估算一个源片段变速、裁剪后最终写出的播放时长。
+
+    时间线以“成片播放时长”为目标，而源读取时长必须按速度反推。
+    该函数将同一计算收敛到一处，保证片段选择（批处理）与逐片段处理
+    （process_one_clip）使用一致的预估，避免二者漂移。
+    """
+    source_duration = subclipped_item.end_time - subclipped_item.start_time
+    return min(float(max_clip_duration), source_duration / float(clip_speed))
+
+
 def is_material_resolution_acceptable(width: int, height: int) -> bool:
     """
     判断素材分辨率是否足够用于合成。
@@ -631,6 +647,9 @@ def concat_video_clips_with_ffmpeg(
     output_dir: str,
     max_duration: float | None = None,
 ):
+    if not clip_files:
+        raise ValueError("clip_files must not be empty")
+
     # Separate renders may share a directory. Each FFmpeg process must keep its
     # own manifest until all codec attempts finish, without overwriting or
     # deleting another render's list.
@@ -997,6 +1016,20 @@ def combine_videos(
     # Direct callers and persisted tasks can still supply the raw string.
     # Normalize it once for all downstream enum access.
     video_concat_mode = VideoConcatMode(video_concat_mode or VideoConcatMode.random)
+
+    # The timeline is built from these parameters. Fail loudly on a non-positive
+    # clip cap (it would yield zero-length source slices and silently produce an
+    # empty film) instead of returning an output path for a missing/truncated
+    # video, and keep the FFmpeg thread count sane.
+    try:
+        max_clip_duration_value = float(max_clip_duration)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_clip_duration must be a positive number") from exc
+    if not math.isfinite(max_clip_duration_value) or max_clip_duration_value <= 0:
+        raise ValueError("max_clip_duration must be a positive number")
+    max_clip_duration = int(max_clip_duration_value)
+    threads = max(1, int(threads if threads else 2))
+
     audio_clip = AudioFileClip(audio_file)
     try:
         # 这里只需要读取旁白音频时长来决定素材视频拼接长度；后续不会再使用
@@ -1222,10 +1255,10 @@ def combine_videos(
             candidate_index = next_candidate_index
             while candidate_index < len(subclipped_items) and batch_duration < remaining_duration:
                 subclipped_item = subclipped_items[candidate_index]
-                source_duration = subclipped_item.end_time - subclipped_item.start_time
-                output_duration = min(
-                    max_clip_duration,
-                    source_duration / normalized_clip_speed,
+                output_duration = _estimate_clip_output_duration(
+                    subclipped_item,
+                    max_clip_duration=max_clip_duration,
+                    clip_speed=normalized_clip_speed,
                 )
                 batch.append((candidate_index, subclipped_item))
                 batch_duration += output_duration
@@ -1889,7 +1922,17 @@ def generate_video(
                 font_size=params.font_size,
             )
 
-        if params.subtitle_enabled and subtitle_path and os.path.exists(subtitle_path):
+        subtitle_file_present = bool(
+            params.subtitle_enabled and subtitle_path and os.path.exists(subtitle_path)
+        )
+        if params.subtitle_enabled and subtitle_path and not subtitle_file_present:
+            # A caller explicitly supplied a subtitle file that is unavailable.
+            # Rendering proceeds without captions, but the omission must be
+            # visible instead of silent.
+            logger.warning(
+                f"subtitle file not found, rendering without subtitles: {subtitle_path}"
+            )
+        if subtitle_file_present:
             subtitles = moviepy_subtitles(subtitle_path)
             shaped_font = subtitle_shaping.video_font(
                 font_path, (text for _, text in subtitles)
