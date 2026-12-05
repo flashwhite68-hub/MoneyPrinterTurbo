@@ -119,6 +119,7 @@ _SUPPORTED_VIDEO_CODECS = (
     "h264_videotoolbox",
 )
 _runtime_disabled_video_codecs = set()
+_runtime_disabled_video_codecs_lock = threading.Lock()
 # MoviePy pipes sRGB frames, and ffmpeg's default RGB→YUV matrix is BT.601 with no color tags,
 # while players and YouTube decode untagged HD as BT.709 and shift the colors. Convert with the
 # BT.709 matrix and tag the stream; setparams writes the tags the -color_* flags alone do not.
@@ -215,7 +216,13 @@ def _get_required_video_duration(audio_duration: float) -> float:
     音频时长时，FFmpeg 可能因为帧率舍入让最终视频略短，因此统一加一个
     轻量余量。函数独立出来，便于测试和后续按实际反馈调整余量大小。
     """
-    return max(0.0, float(audio_duration) + _VIDEO_DURATION_SAFETY_MARGIN)
+    try:
+        duration = float(audio_duration)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if not math.isfinite(duration):
+        duration = 0.0
+    return max(0.0, duration + _VIDEO_DURATION_SAFETY_MARGIN)
 
 
 def is_material_resolution_acceptable(width: int, height: int) -> bool:
@@ -225,6 +232,13 @@ def is_material_resolution_acceptable(width: int, height: int) -> bool:
     标称最小值是 480x480，但允许比它低 `_MIN_DIMENSION_TOLERANCE` 个像素，
     以兼容编码器/消息应用向下取整导致的尺寸（例如 WhatsApp 的 478x850）。
     """
+    try:
+        width = int(width)
+        height = int(height)
+    except (TypeError, ValueError):
+        return False
+    if width < 0 or height < 0:
+        return False
     min_dimension = _MIN_MATERIAL_DIMENSION - _MIN_DIMENSION_TOLERANCE
     return width >= min_dimension and height >= min_dimension
 
@@ -373,7 +387,9 @@ def _get_effective_video_codec(preferred_codec: str | None = None) -> str:
     if selected_codec == _DEFAULT_VIDEO_CODEC:
         return _DEFAULT_VIDEO_CODEC
 
-    if selected_codec in _runtime_disabled_video_codecs:
+    with _runtime_disabled_video_codecs_lock:
+        disabled = selected_codec in _runtime_disabled_video_codecs
+    if disabled:
         logger.warning(
             f"video codec {selected_codec} was disabled after a runtime failure, "
             f"fallback to {_DEFAULT_VIDEO_CODEC}"
@@ -394,7 +410,8 @@ def _get_effective_video_codec(preferred_codec: str | None = None) -> str:
 def _disable_runtime_video_codec(codec: str, reason: str):
     if codec == _DEFAULT_VIDEO_CODEC:
         return
-    _runtime_disabled_video_codecs.add(codec)
+    with _runtime_disabled_video_codecs_lock:
+        _runtime_disabled_video_codecs.add(codec)
     logger.warning(
         f"video codec {codec} failed, fallback to {_DEFAULT_VIDEO_CODEC}. "
         f"reason: {reason}"
@@ -866,7 +883,13 @@ def close_clip(clip):
     gc.collect()
 
 def delete_files(files: List[str] | str):
+    if files is None:
+        return
     if isinstance(files, str):
+        files = [files]
+    try:
+        files = list(files)
+    except TypeError:
         files = [files]
 
     # 循环补足视频时，同一个临时片段路径会在 FFmpeg 拼接列表中出现多次。
@@ -887,6 +910,12 @@ def delete_files(files: List[str] | str):
 
 
 def get_bgm_file(bgm_type: str = "random", bgm_file: str = ""):
+    if bgm_type is None:
+        bgm_type = ""
+    if bgm_file is None:
+        bgm_file = ""
+    bgm_type = str(bgm_type)
+    bgm_file = str(bgm_file)
     if not bgm_type:
         return ""
 
@@ -996,6 +1025,12 @@ def combine_videos(
 ) -> str:
     # Direct callers and persisted tasks can still supply the raw string.
     # Normalize it once for all downstream enum access.
+    if video_paths is None:
+        video_paths = []
+    try:
+        video_paths = list(video_paths)
+    except TypeError:
+        video_paths = [video_paths]
     video_concat_mode = VideoConcatMode(video_concat_mode or VideoConcatMode.random)
     audio_clip = AudioFileClip(audio_file)
     try:
@@ -1307,8 +1342,17 @@ def wrap_text(text, max_width, font="Arial", fontsize=60, *, shaped=None, fallba
     # 控制在视频可用宽度内，避免大字号或中文长句直接溢出画面。
     # 含阿拉伯字母的字幕整段由 khatt 整形绘制（见 subtitle_shaping），手工
     # 换行拆出的每一行（包括其中的英文翻译行）都要按 khatt 测量。
+    if text is None:
+        text = ""
+    text = str(text)
     if shaped is None:
         shaped = subtitle_shaping.needs_shaping(text)
+    try:
+        max_width = int(max_width)
+    except (TypeError, ValueError):
+        max_width = 1
+    if max_width <= 0:
+        max_width = 1
     if "\n" in text:
         # Hard breaks in SRT text are separate layout lines. Measuring a token
         # across a newline makes Pillow count both lines as one wide string,
@@ -2109,7 +2153,7 @@ def preprocess_video(
     local_videos_dir = utils.storage_dir("local_videos", create=True)
 
     for material in materials:
-        if not material.url:
+        if material is None or not getattr(material, "url", None):
             continue
 
         try:
