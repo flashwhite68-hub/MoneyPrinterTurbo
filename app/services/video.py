@@ -5,7 +5,6 @@ import io
 import math
 import os
 import random
-import gc
 import subprocess
 import sys
 import tempfile
@@ -205,6 +204,28 @@ def _apply_subtitle_spring_animation(clip, subtitle_duration: float):
     # apply_to=["mask"] 是修复的关键：MoviePy 默认只处理颜色帧，旧实现因此
     # 在每条字幕出现时短暂保留原尺寸蒙版，并显示黑色文字轮廓。
     return clip.transform(transform_frame, apply_to=["mask"])
+
+
+_DEFAULT_MAX_CLIP_DURATION_SECONDS = 5
+
+
+def _normalize_max_clip_duration(value, default: float = _DEFAULT_MAX_CLIP_DURATION_SECONDS) -> float:
+    """把最大片段时长归一化为有限正数。
+
+    零、负数或非数值会让“按片段时长推进切片起点”的循环永远无法前进（起点
+    不再增大），导致素材切片阶段死循环。调用方直接传 API 之外的值时统一
+    回退默认值，并记录告警便于定位来源。
+    """
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        duration = default
+    if not math.isfinite(duration) or duration <= 0:
+        logger.warning(
+            f"invalid max clip duration {value!r}, fallback to {default:g} seconds"
+        )
+        return default
+    return duration
 
 
 def _get_required_video_duration(audio_duration: float) -> float:
@@ -457,6 +478,10 @@ def _write_videofile_with_codec_fallback(
             used_codec = _write_videofile_with_codec_fallback(
                 clip, temp_output, codec, **kwargs
             )
+            if os.path.getsize(temp_output) == 0:
+                # A zero-byte encoder output is a failed render even when the
+                # writer call itself returned. Keep the previous file intact.
+                raise RuntimeError("video encoding produced no output")
             os.replace(temp_output, output_file)
             return used_codec
         finally:
@@ -861,9 +886,6 @@ def close_clip(clip):
             
     except Exception as e:
         logger.error(f"failed to close clip: {str(e)}")
-    
-    del clip
-    gc.collect()
 
 def delete_files(files: List[str] | str):
     if isinstance(files, str):
@@ -1020,6 +1042,8 @@ def combine_videos(
         # 也避免在逐片段热路径中重复输出相同日志。
         logger.info(f"clip playback speed: {normalized_clip_speed:.2f}x")
     # max_clip_duration 约束的是成片里的最终播放时长，而不是源视频读取时长。
+    # 先归一化：零或负值会让切片起点循环永不前进，进而死循环。
+    max_clip_duration = _normalize_max_clip_duration(max_clip_duration)
     # MoviePy 以 0.5 倍速播放 1.5 秒源画面会得到 3 秒片段，以 2 倍速播放
     # 6 秒源画面同样会得到 3 秒片段。因此切片前必须按速度反推源时长；如果
     # 仍固定读取 3 秒再慢放、裁剪，下一段却从源视频第 3 秒开始，会跳过中间
@@ -1887,6 +1911,16 @@ def generate_video(
                 text=text,
                 font=font_path,
                 font_size=params.font_size,
+            )
+
+        if params.subtitle_enabled and not subtitle_path:
+            logger.warning(
+                "subtitles are enabled but no subtitle file was provided, "
+                "rendering without subtitles"
+            )
+        elif params.subtitle_enabled and not os.path.exists(subtitle_path):
+            logger.warning(
+                f"subtitle file not found, rendering without subtitles: {subtitle_path}"
             )
 
         if params.subtitle_enabled and subtitle_path and os.path.exists(subtitle_path):

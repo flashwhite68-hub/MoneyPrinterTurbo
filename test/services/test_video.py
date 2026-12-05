@@ -2200,5 +2200,149 @@ class TestMaterialResolutionTolerance(unittest.TestCase):
         self.assertFalse(vd.is_material_resolution_acceptable(320, 240))
 
 
+class TestTimelineAndOutputHardening(unittest.TestCase):
+    """切片时长与成片落盘的回归测试。"""
+
+    def setUp(self):
+        self.original_app_config = dict(config.app)
+        vd._runtime_disabled_video_codecs.clear()
+        vd._ffmpeg_encoder_exists.cache_clear()
+
+    def tearDown(self):
+        config.app.clear()
+        config.app.update(self.original_app_config)
+        vd._runtime_disabled_video_codecs.clear()
+        vd._ffmpeg_encoder_exists.cache_clear()
+
+    def test_normalize_max_clip_duration_rejects_non_positive_values(self):
+        """零、负数、非数值与非有限值必须回退默认时长，而不是死循环。"""
+        for value in (0, 0.0, -1, -0.5, "abc", None, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    vd._normalize_max_clip_duration(value),
+                    vd._DEFAULT_MAX_CLIP_DURATION_SECONDS,
+                )
+
+        self.assertEqual(vd._normalize_max_clip_duration(2.5), 2.5)
+
+    def test_combine_videos_survives_zero_max_clip_duration(self):
+        """max_clip_duration<=0 曾经让切片起点永不前进；现在必须按默认时长继续。"""
+
+        class _FakeAudioClip:
+            duration = 6.0
+
+            def close(self):
+                pass
+
+        class _FakeVideoClip:
+            def __init__(self, duration):
+                self.duration = duration
+                self.size = (1080, 1920)
+                self.w = 1080
+                self.h = 1920
+
+            def subclipped(self, start_time, end_time):
+                return _FakeVideoClip(end_time - start_time)
+
+            def with_speed_scaled(self, factor):
+                return _FakeVideoClip(self.duration / factor)
+
+            def close(self):
+                pass
+
+        source_ranges = []
+
+        def _open_fake_video_clip(_video_path):
+            clip = _FakeVideoClip(20.0)
+            original_subclipped = clip.subclipped
+
+            def _record(start_time, end_time):
+                source_ranges.append((start_time, end_time))
+                return original_subclipped(start_time, end_time)
+
+            clip.subclipped = _record
+            return clip
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            combined_video_path = os.path.join(temp_dir, "combined.mp4")
+            with (
+                patch.object(vd, "AudioFileClip", return_value=_FakeAudioClip()),
+                patch.object(
+                    vd, "_open_video_clip_quietly", side_effect=_open_fake_video_clip
+                ),
+                patch.object(vd, "_write_videofile_with_codec_fallback"),
+                patch.object(
+                    vd,
+                    "_prioritize_unique_source_clips",
+                    side_effect=lambda subclipped_items, concat_mode: subclipped_items,
+                ),
+                patch.object(vd, "concat_video_clips_with_ffmpeg"),
+                patch.object(vd, "delete_files"),
+                patch.object(vd.logger, "warning") as warning,
+            ):
+                result = vd.combine_videos(
+                    combined_video_path=combined_video_path,
+                    video_paths=["clip.mp4"],
+                    audio_file=os.path.join(temp_dir, "audio.mp3"),
+                    max_clip_duration=0,
+                )
+
+        self.assertEqual(result, combined_video_path)
+        # 与 max_clip_duration=5（默认）完全一致的行为：两段 5 秒切片覆盖 6.1 秒。
+        self.assertEqual(source_ranges, [(0, 5.0), (5.0, 10.0)])
+        warning.assert_called_once()
+        self.assertIn("invalid max clip duration", warning.call_args.args[0])
+
+    def test_atomic_write_rejects_zero_byte_encoder_output(self):
+        """编码器“成功返回”但输出为空时，必须保留旧成片并报错。"""
+
+        class _SilentClip:
+            def write_videofile(self, output_file, codec, **_kwargs):
+                Path(output_file).write_bytes(b"")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            final_path = Path(temp_dir, "final-1.mp4")
+            final_path.write_bytes(b"previous complete mp4")
+
+            with self.assertRaisesRegex(RuntimeError, "produced no output"):
+                vd._write_videofile_with_codec_fallback(
+                    _SilentClip(),
+                    str(final_path),
+                    codec="libx264",
+                    atomic_output=True,
+                )
+
+            self.assertEqual(final_path.read_bytes(), b"previous complete mp4")
+            self.assertEqual(list(Path(temp_dir).iterdir()), [final_path])
+
+    def test_generate_video_warns_when_subtitle_file_missing(self):
+        """字幕开关打开但文件缺失时必须显式告警，不能悄悄产出无字幕成片。"""
+        params = vd.VideoParams(video_subject="test", bgm_type="")
+        missing_subtitle = "does-not-exist.srt"
+        source_video = _FakeMoviePyClip()
+        voice_source = _FakeMoviePyClip()
+
+        with (
+            patch.object(vd, "_open_video_clip_quietly", return_value=source_video),
+            patch.object(vd, "AudioFileClip", return_value=voice_source),
+            patch.object(vd, "_write_videofile_with_codec_fallback") as writer,
+            patch.object(vd.logger, "warning") as warning,
+        ):
+            result = vd.generate_video(
+                video_path="combined.mp4",
+                audio_path="voice.mp3",
+                subtitle_path=missing_subtitle,
+                output_file="final.mp4",
+                params=params,
+            )
+
+        self.assertTrue(result)
+        writer.assert_called_once()
+        warning.assert_called_once()
+        message = warning.call_args.args[0]
+        self.assertIn("subtitle file not found", message)
+        self.assertIn(missing_subtitle, message)
+
+
 if __name__ == "__main__":
     unittest.main()
